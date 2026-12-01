@@ -21,8 +21,9 @@ SORT_BUTTON = re.compile(r"^(Most relevant|Newest|All comments|Top comments)$", 
 ALL_COMMENTS_ITEM = re.compile(r"^All comments", re.I)
 NEWEST_ITEM = re.compile(r"^Newest", re.I)
 
-# Parent-level pagination: "View more comments", "View 12 more comments", "See previous comments".
-MORE_COMMENTS = re.compile(r"^(View|See) (\d+ )?(more|previous) comments", re.I)
+# Parent-level pagination: "View more comments", "View 12 more comments", "See previous comments",
+# and "View hidden comments" (videos without a sort menu keep some comments behind it).
+MORE_COMMENTS = re.compile(r"^(View|See) (\d+ )?(more|previous|hidden) comments", re.I)
 # Nested thread pagination: "3 replies", "View all 12 replies", "View 2 more replies",
 # "View previous replies", "Jane replied · 4 replies". Never the bare "Reply" action.
 MORE_REPLIES = re.compile(
@@ -31,6 +32,9 @@ MORE_REPLIES = re.compile(
 
 # A reel's or video's comment counter, "Comment, 147 comments"; it opens the comment panel.
 VIDEO_COMMENTS_BUTTON = re.compile(r"^Comment, [\d.,]+\s*[KM]? comments?$", re.I)
+
+# A comment or reply in a comment list: <div role="article" aria-label="Comment by Jane Doe 2 days ago">.
+COMMENT_ARTICLE = re.compile(r"^(Comment|Reply) by ", re.I)
 
 # The post's "..." menu and its "Share history" item (lists everyone who shared it).
 POST_MENU_BUTTON = re.compile(r"^(Actions for this post|More options for this post)", re.I)
@@ -111,11 +115,36 @@ async def switch_to_all_comments(page: Page) -> str | None:
     return None
 
 
+async def _comment_panel_box(page: Page) -> dict | None:
+    """Where the comment list is: its sort button, or else its first comment.
+    Videos with few comments have no sort button at all."""
+    for locator in (
+        page.get_by_role("button", name=SORT_BUTTON).first,
+        page.get_by_role("article", name=COMMENT_ARTICLE).first,
+    ):
+        try:
+            if await locator.is_visible():
+                return await locator.bounding_box()
+        except Exception:
+            continue
+    return None
+
+
+async def _wait_for_comment_panel(page: Page, timeout: float = 10.0) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if await _comment_panel_box(page):
+            return True
+        await asyncio.sleep(0.5)
+    return False
+
+
 async def open_video_comments(page: Page) -> bool:
     """Reels and videos show their comments in a side panel that opens from the
-    "Comment, N comments" button. Returns True once the panel is open."""
-    sort_button = page.get_by_role("button", name=SORT_BUTTON).first
-    if await sort_button.is_visible():
+    "Comment, N comments" button. Returns True once the panel shows its sort
+    button or a comment (videos with few comments have no sort button)."""
+    if await _comment_panel_box(page):
         return True
     # The first counter is the open reel's; later ones belong to the next reels in the feed.
     button = page.get_by_role("button", name=VIDEO_COMMENTS_BUTTON).first
@@ -126,9 +155,7 @@ async def open_video_comments(page: Page) -> bool:
         return False
     if not await _click(button):
         return False
-    try:
-        await sort_button.wait_for(state="visible", timeout=10000)
-    except PlaywrightTimeoutError:
+    if not await _wait_for_comment_panel(page):
         print("The video's comment panel did not open.")
         return False
     return True
@@ -173,8 +200,8 @@ async def _hover_scroll_area(page: Page) -> None:
     viewport = page.viewport_size
     if video_id(page.url) is not None and viewport:
         # Reels: the wheel over the video jumps to the next reel, so stay over
-        # the comment panel, found by its sort button.
-        box = await page.get_by_role("button", name=SORT_BUTTON).first.bounding_box()
+        # the comment panel, found by its sort button or its first comment.
+        box = await _comment_panel_box(page)
         if box:
             await page.mouse.move(box["x"] + box["width"] / 2, viewport["height"] / 2)
             return
